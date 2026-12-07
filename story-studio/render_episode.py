@@ -119,6 +119,30 @@ l.new(tex.outputs['Color'],dark.inputs[1])
 bs=n.get('Principled BSDF');l.new(dark.outputs[0],bs.inputs['Base Color']);bs.inputs['Roughness'].default_value=.93
 bump=n.new('ShaderNodeBump');bump.inputs['Strength'].default_value=.32;bump.inputs['Distance'].default_value=.006
 l.new(tex.outputs['Color'],bump.inputs['Height']);l.new(bump.outputs['Normal'],bs.inputs['Normal']);g.data.materials.append(mat)
+# Imported scan geometry, not placeholder shapes. Keep it behind the performer.
+scene_report=json.loads((p/'output/scene_assets.json').read_text())
+for asset in scene_report['assets']:
+    before=set(s.objects)
+    bpy.ops.import_scene.gltf(filepath=str(p/asset['gltf']))
+    imported=[obj for obj in s.objects if obj not in before]
+    models=[obj for obj in imported if obj.type=='MESH']
+    assert models,asset['asset']
+    bpy.context.view_layer.update()
+    mats=[obj.matrix_world.copy() for obj in models]
+    pts=[obj.matrix_world @ Vector(c) for obj in models for c in obj.bound_box]
+    low=Vector(tuple(min(v[i] for v in pts) for i in range(3)))
+    high=Vector(tuple(max(v[i] for v in pts) for i in range(3)))
+    center=Vector(((low.x+high.x)/2,(low.y+high.y)/2,low.z))
+    span=max(high-low);assert span>0
+    placements=[(-.65,-.75,.65),(-.8,.20,.5),(.15,-1.0,.8)] if 'rock' in asset['asset'] else [(-.5,-.55,.35),(-.4,.50,.3),(.45,-.7,.4),(-1,-.1,.5)]
+    for k,(a,b,width) in enumerate(placements):
+        offset=forward*a+side*b
+        transform=Matrix.Translation(offset) @ Matrix.Rotation(k*.9,4,'Z') @ Matrix.Scale(width/span,4) @ Matrix.Translation(-center)
+        for obj,m in zip(models,mats):
+            copy=obj.copy();copy.parent=None;s.collection.objects.link(copy)
+            copy.matrix_world=transform @ m
+    for obj in imported:bpy.data.objects.remove(obj,do_unlink=True)
+bpy.context.view_layer.update()
 world=bpy.data.worlds.new('Forest');world.use_nodes=True;s.world=world
 n=world.node_tree.nodes;env=n.new('ShaderNodeTexEnvironment');env.image=bpy.data.images.load(str(p/'assets/forest.hdr'));world.node_tree.links.new(env.outputs['Color'],n['Background'].inputs['Color']);n['Background'].inputs['Strength'].default_value=.55
 def aim(obj,t):obj.rotation_euler=(Vector(t)-obj.location).to_track_quat('-Z','Y').to_euler()
