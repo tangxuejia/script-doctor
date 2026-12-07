@@ -1,0 +1,103 @@
+name: Duckling look development
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-duck-lookdev.yml']
+permissions:
+  contents: read
+jobs:
+  lookdev:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Install tested Blender environment
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y blender python3-numpy
+          blender -b --python-exit-code 1 --python-expr "import numpy; print(numpy.__version__)"
+      - name: Download licensed external assets
+        run: |
+          mkdir -p assets output
+          curl -fL --retry 2 --max-time 90 'https://cdn.mint.gg/owned-artifacts/0ad34d7cd68b9b7c2364e28eba85f4bc571c4ad1c6aa7e651126f469610b149c' -o assets/duck.glb
+          curl -fL --retry 2 --max-time 90 'https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/mossy_forest_1k.hdr' -o assets/forest.hdr
+          curl -fL --retry 2 --max-time 90 'https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forrest_ground_01/forrest_ground_01_diff_1k.jpg' -o assets/ground.jpg
+          python3 - <<'PY'
+          import pathlib,struct,hashlib,json
+          b=pathlib.Path('assets/duck.glb').read_bytes()
+          assert b[:4]==b'glTF' and struct.unpack_from('<II',b,4)==(2,len(b))
+          assert pathlib.Path('assets/ground.jpg').read_bytes()[:2]==b'\xff\xd8'
+          assert pathlib.Path('assets/forest.hdr').read_bytes().startswith((b'#?RADIANCE',b'#?RGBE'))
+          pathlib.Path('output/assets.json').write_text(json.dumps([{'path':str(p),'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in pathlib.Path('assets').iterdir()],indent=2))
+          pathlib.Path('output/credits.txt').write_text('Mint Yellow Duckling, CC0, https://mint.gg/free-3d-models/yellow-duckling\nPoly Haven Mossy Forest HDRI and Forest Ground 01, CC0, https://polyhaven.com/a/mossy_forest and https://polyhaven.com/a/forrest_ground_01\nStatic look-development test, not an animated rig.\n')
+          PY
+      - name: Render two camera views
+        run: |
+          cat > /tmp/look.py <<'PY'
+          import bpy, math, pathlib, json
+          from mathutils import Vector
+          p=pathlib.Path.cwd()
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          s=bpy.context.scene
+          bpy.ops.import_scene.gltf(filepath=str(p/'assets/duck.glb'))
+          meshes=[o for o in s.objects if o.type=='MESH']
+          assert meshes
+          bpy.context.view_layer.update()
+          # Normalize imported mesh world coordinates; preserve all embedded material slots.
+          for o in meshes:
+              m=o.matrix_world.copy()
+              o.parent=None
+              o.matrix_world=m
+          bpy.context.view_layer.update()
+          pts=[o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+          lo=Vector(tuple(min(v[i] for v in pts) for i in range(3)))
+          hi=Vector(tuple(max(v[i] for v in pts) for i in range(3)))
+          center=(lo+hi)*.5
+          base=Vector((center.x,center.y,lo.z))
+          scale=.42/max(hi-lo)
+          for o in meshes:
+              o.location=(o.location-base)*scale
+              o.scale*=scale
+              for face in o.data.polygons: face.use_smooth=True
+          bpy.context.view_layer.update()
+          pts=[o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+          lo=Vector(tuple(min(v[i] for v in pts) for i in range(3)))
+          hi=Vector(tuple(max(v[i] for v in pts) for i in range(3)))
+          focus=(lo+hi)*.5
+          bpy.ops.mesh.primitive_plane_add(size=20,location=(0,0,lo.z-.001))
+          g=bpy.context.object
+          mat=bpy.data.materials.new('Scanned forest ground');mat.use_nodes=True
+          n=mat.node_tree.nodes;l=mat.node_tree.links
+          tex=n.new('ShaderNodeTexImage');tex.image=bpy.data.images.load(str(p/'assets/ground.jpg'))
+          coords=n.new('ShaderNodeTexCoord');mapping=n.new('ShaderNodeVectorMath');mapping.operation='SCALE';mapping.inputs[3].default_value=2.8
+          l.new(coords.outputs['Object'],mapping.inputs[0]);l.new(mapping.outputs[0],tex.inputs['Vector'])
+          bs=n.get('Principled BSDF');l.new(tex.outputs['Color'],bs.inputs['Base Color']);bs.inputs['Roughness'].default_value=.92
+          bump=n.new('ShaderNodeBump');bump.inputs['Strength'].default_value=.22;bump.inputs['Distance'].default_value=.012
+          l.new(tex.outputs['Color'],bump.inputs['Height']);l.new(bump.outputs['Normal'],bs.inputs['Normal'])
+          g.data.materials.append(mat)
+          world=bpy.data.worlds.new('Forest');world.use_nodes=True;s.world=world
+          n=world.node_tree.nodes;env=n.new('ShaderNodeTexEnvironment');env.image=bpy.data.images.load(str(p/'assets/forest.hdr'));world.node_tree.links.new(env.outputs['Color'],n['Background'].inputs['Color']);n['Background'].inputs['Strength'].default_value=.7
+          def aim(o,t):o.rotation_euler=(Vector(t)-o.location).to_track_quat('-Z','Y').to_euler()
+          for loc,power,color,size in [((-.6,-.7,1.05),65,(1,.83,.62),.65),((.45,.55,.8),42,(.82,.92,1),.4)]:
+              bpy.ops.object.light_add(type='AREA',location=loc);o=bpy.context.object;o.data.energy=power;o.data.color=color;o.data.shape='DISK';o.data.size=size;aim(o,focus)
+          bpy.ops.object.camera_add();cam=bpy.context.object;s.camera=cam
+          cam.data.lens=52;cam.data.dof.use_dof=True;cam.data.dof.aperture_fstop=5.6
+          s.render.engine='CYCLES';s.cycles.device='CPU';s.cycles.samples=128;s.cycles.use_denoising=False
+          for v in s.view_layers:v.cycles.use_denoising=False
+          s.render.resolution_x=540;s.render.resolution_y=960;s.render.resolution_percentage=100
+          s.render.image_settings.file_format='PNG'
+          for i,loc in enumerate(((.68,-.95,.42),(-.68,.95,.42)),1):
+              cam.location=loc;aim(cam,focus);cam.data.dof.focus_distance=(cam.location-focus).length
+              s.render.filepath=str(p/f'output/duck_view_{i}.png');bpy.ops.render.render(write_still=True)
+          bpy.ops.file.pack_all()
+          bpy.ops.wm.save_as_mainfile(filepath=str(p/'output/duck_lookdev.blend'))
+          pathlib.Path('output/scene.json').write_text(json.dumps({'mesh_count':len(meshes),'triangles':sum(len(o.data.polygons) for o in meshes),'renderer':'Cycles CPU','samples':128,'resolution':[540,960],'rigged':False,'views':2},indent=2))
+          PY
+          blender -b --python-exit-code 1 --python /tmp/look.py
+          test -s output/duck_view_1.png && test -s output/duck_view_2.png
+      - name: Upload look development outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: duck-lookdev
+          path: output/
+          retention-days: 3
