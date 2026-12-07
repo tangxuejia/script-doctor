@@ -32,7 +32,16 @@ jobs:
           sys.path.insert(0,'story-studio')
           import fetch_scene_assets as f
           f.MAX_TOTAL=120*1024*1024
-          records=[f.fetch(a) for a in ('fern_02','fir_tree_01')]
+          records=[]
+          for name in ('fern_02','moss_01'):
+              try:
+                  records.append(f.fetch(name))
+              except Exception as exc:
+                  print('ASSET_SKIPPED',name,type(exc).__name__,str(exc))
+              if records:break
+          assert records,'No bounded vegetation asset obtained'
+          f.file('https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/tree_bark_03/tree_bark_03_diff_1k.jpg',pathlib.Path('assets/bark.jpg'))
+
           pathlib.Path('output/forest_assets.json').write_text(json.dumps(dict(credit='Powered by Poly Haven',assets=records),indent=2))
           print('FOREST_ASSETS_OK',f.total)
           PY
