@@ -1,0 +1,28 @@
+name: Story Studio director and resume regression
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-regression.yml']
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify local director request and rejection logic
+        run: |
+          python3 -m py_compile story-studio/*.py
+          python3 story-studio/ai_director.py --selftest
+      - name: Verify resume and corrupted chunk recovery with synthetic frames
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg espeak-ng
+          python3 story-studio/test_resume.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: story-resume-audit
+          path: resume-test.json
+          retention-days: 3
