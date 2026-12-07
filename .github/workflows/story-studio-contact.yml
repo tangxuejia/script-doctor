@@ -1,0 +1,36 @@
+name: Story Studio ground contact
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-contact.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  contact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: forest-alpha-repair
+          run-id: 47893573401
+          github-token: ${{ github.token }}
+          path: baseline
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install --retries 1 --timeout 45 bpy==4.2.23
+      - run: |
+          mkdir -p output
+          python - <<'PY'
+          import bpy,runpy,pathlib
+          bpy.ops.wm.open_mainfile(filepath=str(pathlib.Path('baseline/forest_alpha_fixed.blend').resolve()))
+          runpy.run_path('story-studio/refine_contact.py',run_name='__main__')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: contact-audit
+          path: output/
+          retention-days: 3
