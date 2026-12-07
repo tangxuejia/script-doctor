@@ -1,0 +1,114 @@
+name: Story Studio episode pipeline
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['story-studio/episode.json', '.github/workflows/story-studio-episode.yml']
+permissions:
+  contents: read
+concurrency:
+  group: story-studio-episode
+  cancel-in-progress: false
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    outputs:
+      ready: ${{ steps.plan.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Python and JS contracts
+        run: |
+          python3 -m py_compile story-studio/*.py
+          python3 story-studio/episode_plan.py
+          node --input-type=module - <<'JS'
+          import {makeDemo,validatePlan} from './story-studio/director.mjs';
+          for (let n of [10,180,300]) {
+            let v=validatePlan(makeDemo(n));if(v.seconds!==n||v.frames!==n*12)throw Error('Duration mismatch');
+          }
+          let p=makeDemo(10);p.shots[0].action='fly';let rejected=false;
+          try{validatePlan(p)}catch(e){rejected=true}
+          if(!rejected)throw Error('Invalid action accepted');
+          console.log('JS_CONTRACT_OK');
+          JS
+      - id: plan
+        name: Enforce bounded sample budget
+        run: |
+          if [ ! -f story-studio/episode.json ]; then
+            echo ready=false >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0,'story-studio')
+          from episode_plan import load
+          p,v=load('story-studio/episode.json')
+          assert p['quality']=='preview' and v['frames']<=120 and v['fps']==12, 'Only bounded 12fps preview allowed on free test runner'
+          PY
+          echo ready=true >> "$GITHUB_OUTPUT"
+  render:
+    needs: contract
+    if: needs.contract.outputs.ready == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install verified renderer and audio tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y blender python3-numpy ffmpeg espeak-ng
+          blender -b --python-exit-code 1 --python-expr "import numpy; print(numpy.__version__)"
+      - name: Download licensed external assets
+        run: |
+          mkdir -p assets output
+          curl -fL --retry 2 --max-time 90 'https://cdn.mint.gg/owned-artifacts/0ad34d7cd68b9b7c2364e28eba85f4bc571c4ad1c6aa7e651126f469610b149c' -o assets/duck.glb
+          curl -fL --retry 2 --max-time 90 'https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/mossy_forest_1k.hdr' -o assets/forest.hdr
+          curl -fL --retry 2 --max-time 90 'https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forrest_ground_01/forrest_ground_01_diff_1k.jpg' -o assets/ground.jpg
+          python3 - <<'PY'
+          import pathlib,struct,hashlib,json
+          b=pathlib.Path('assets/duck.glb').read_bytes()
+          assert b[:4]==b'glTF' and struct.unpack_from('<II',b,4)==(2,len(b))
+          assert pathlib.Path('assets/ground.jpg').read_bytes()[:2]==b'\xff\xd8'
+          assert pathlib.Path('assets/forest.hdr').read_bytes().startswith((b'#?RADIANCE',b'#?RGBE'))
+          pathlib.Path('output/assets.json').write_text(json.dumps([{'path':str(p),'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in pathlib.Path('assets').iterdir()],indent=2))
+          pathlib.Path('output/credits.txt').write_text('Mint Yellow Duckling, CC0, https://mint.gg/free-3d-models/yellow-duckling\nPoly Haven Mossy Forest HDRI and Forest Ground 01, CC0, https://polyhaven.com/a/mossy_forest and https://polyhaven.com/a/forrest_ground_01\nExperimental automatic rig; not production-approved. Powered by Poly Haven.\n')
+          PY
+      - name: Fetch scanned forest assets
+        run: python3 story-studio/fetch_scene_assets.py
+      - name: Render bounded episode
+        env:
+          STORY_SAMPLES: '24'
+        run: blender -b --python-exit-code 1 --python story-studio/render_episode.py
+      - name: Generate narration and subtitles
+        run: python3 story-studio/make_audio.py story-studio/episode.json
+      - name: Encode and verify complete sample
+        run: |
+          ffmpeg -v error -framerate 12 -i output/frames/frame_%04d.png -i output/narration.wav -vf hqdn3d=1.2:1.0:3.0:2.0 -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart output/episode.mp4
+          ffmpeg -v error -i output/episode.mp4 -f null -
+          ffprobe -v error -show_format -show_streams -of json output/episode.mp4 > output/video.json
+          python3 - <<'PY'
+          import json,pathlib,sys
+          sys.path.insert(0,'story-studio')
+          from episode_plan import load
+          _,p=load('story-studio/episode.json')
+          v=json.loads(pathlib.Path('output/video.json').read_text())
+          video=next(s for s in v['streams'] if s['codec_type']=='video')
+          audio=next(s for s in v['streams'] if s['codec_type']=='audio')
+          assert int(video['nb_frames'])==p['frames']
+          assert (video['width'],video['height'])==tuple(p['resolution'])
+          assert abs(float(video['duration'])-p['seconds'])<.05
+          assert abs(float(audio['duration'])-p['seconds'])<.15
+          assert len(list(pathlib.Path('output/frames').glob('*.png')))==p['frames']
+          print('EPISODE_OK',p['seconds'],p['frames'])
+          PY
+      - name: Upload outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: story-episode
+          path: |
+            output/*.json
+            output/*.txt
+            output/*.mp4
+            output/*.srt
+            output/*.blend
+            output/frames/
+          retention-days: 3
