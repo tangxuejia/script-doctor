@@ -2,7 +2,7 @@ name: Story Studio episode pipeline
 on:
   push:
     branches: [story-studio-render-test]
-    paths: ['story-studio/episode.json', '.github/workflows/story-studio-episode.yml']
+    paths: ['story-studio/episode.json']
 permissions:
   contents: read
 concurrency:
@@ -71,14 +71,14 @@ jobs:
           pathlib.Path('output/assets.json').write_text(json.dumps([{'path':str(p),'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in pathlib.Path('assets').iterdir()],indent=2))
           pathlib.Path('output/credits.txt').write_text('Mint Yellow Duckling, CC0, https://mint.gg/free-3d-models/yellow-duckling\nPoly Haven Mossy Forest HDRI and Forest Ground 01, CC0, https://polyhaven.com/a/mossy_forest and https://polyhaven.com/a/forrest_ground_01\nExperimental automatic rig; not production-approved. Powered by Poly Haven.\n')
           PY
+      - name: Generate narration and subtitles
+        run: python3 story-studio/make_audio.py story-studio/episode.json
       - name: Fetch scanned forest assets
         run: python3 story-studio/fetch_scene_assets.py
       - name: Render bounded episode
         env:
           STORY_SAMPLES: '24'
         run: blender -b --python-exit-code 1 --python story-studio/render_episode.py
-      - name: Generate narration and subtitles
-        run: python3 story-studio/make_audio.py story-studio/episode.json
       - name: Encode and verify complete sample
         run: |
           ffmpeg -v error -framerate 12 -i output/frames/frame_%04d.png -i output/narration.wav -vf hqdn3d=1.2:1.0:3.0:2.0 -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart output/episode.mp4
