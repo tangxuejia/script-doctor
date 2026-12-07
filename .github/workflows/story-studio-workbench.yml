@@ -1,0 +1,69 @@
+name: Story Studio mobile and batch smoke tests
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-workbench.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate long-form chunk planner
+        run: |
+          python3 -m py_compile story-studio/*.py
+          python3 story-studio/episode_plan.py
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0,'story-studio')
+          from batch_render import ranges
+          for n in (120,2160,3600,9000):
+              parts=ranges(n)
+              assert [i for a,b in parts for i in range(a,b+1)]==list(range(1,n+1))
+          print('CHUNK_PLAN_OK')
+          PY
+      - name: Install browser for mobile smoke test
+        run: |
+          npm install --no-save playwright
+          npx playwright install chromium
+      - name: Test mobile controls and export
+        run: |
+          mkdir -p preview
+          node --input-type=module - <<'JS'
+          import {chromium} from 'playwright';
+          import {pathToFileURL} from 'node:url';
+          import fs from 'node:fs/promises';
+          const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+          const page=await browser.newPage({viewport:{width:390,height:844},isMobile:true,acceptDownloads:true});
+          const errors=[];page.on('pageerror',e=>errors.push(String(e)));
+          await page.goto(pathToFileURL(process.cwd()+'/story-studio/workbench.html').href);
+          await page.locator('#duration').fill('180');
+          await page.locator('#demo').click();
+          await page.locator('#summary').waitFor();
+          if(!(await page.locator('#summary').innerText()).includes('2160'))throw Error('Wrong duration');
+          const download=page.waitForEvent('download');
+          await page.locator('#export').click();
+          await (await download).saveAs('preview/episode_180s.json');
+          const p=JSON.parse(await fs.readFile('preview/episode_180s.json','utf8'));
+          if(p.production.seconds!==180||p.production.frames!==2160)throw Error('Invalid download');
+          await page.locator('#duration').fill('10');
+          await page.locator('#demo').click();
+          await page.locator('#import').fill(JSON.stringify({...p,asset:'unknown'}));
+          await page.locator('#load').click();
+          if(!(await page.locator('#error').innerText()).trim())throw Error('Missing validation error');
+          await page.locator('#demo').click();
+          await page.screenshot({path:'preview/mobile.png',fullPage:true});
+          if(errors.length)throw Error(errors.join('; '));
+          if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+2))throw Error('Horizontal overflow');
+          await browser.close();
+          console.log('MOBILE_OK');
+          JS
+          cp story-studio/workbench.html preview/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: story-studio-workbench
+          path: preview/
+          retention-days: 3
