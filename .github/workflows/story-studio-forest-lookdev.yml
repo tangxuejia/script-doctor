@@ -18,12 +18,6 @@ jobs:
           run-id: 47863984182
           github-token: ${{ github.token }}
           path: baseline
-      - name: Install official Blender with OIDN
-        run: |
-          curl -fL --retry 2 --max-time 240 https://download.blender.org/release/Blender4.2/blender-4.2.23-linux-x64.tar.xz -o /tmp/blender.tar.xz
-          mkdir -p /tmp/blender
-          tar -xJf /tmp/blender.tar.xz -C /tmp/blender --strip-components=1
-          /tmp/blender/blender --version
       - name: Fetch bounded external forest geometry
         run: |
           mkdir -p output
@@ -32,23 +26,28 @@ jobs:
           sys.path.insert(0,'story-studio')
           import fetch_scene_assets as f
           f.MAX_TOTAL=120*1024*1024
-          records=[]
-          for name in ('fern_02','moss_01'):
-              try:
-                  records.append(f.fetch(name))
-              except Exception as exc:
-                  print('ASSET_SKIPPED',name,type(exc).__name__,str(exc))
-              if records:break
-          assert records,'No bounded vegetation asset obtained'
+          records=[f.fetch('moss_01')]
           f.file('https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/tree_bark_03/tree_bark_03_diff_1k.jpg',pathlib.Path('assets/bark.jpg'))
 
           pathlib.Path('output/forest_assets.json').write_text(json.dumps(dict(credit='Powered by Poly Haven',assets=records),indent=2))
           print('FOREST_ASSETS_OK',f.total)
           PY
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned Blender Python package
+        run: |
+          python -m venv /tmp/bpy-env
+          /tmp/bpy-env/bin/pip install --disable-pip-version-check --retries 1 --timeout 45 'bpy==4.2.23'
+          /tmp/bpy-env/bin/python -c "import bpy; print('BPY_OK', bpy.app.version_string); print('OIDN', bpy.app.build_options.cycles)"
       - name: Render two controlled comparison images
         run: |
           test -s baseline/episode.blend
-          /tmp/blender/blender -b baseline/episode.blend --python-exit-code 1 --python story-studio/forest_lookdev.py
+          /tmp/bpy-env/bin/python - <<'PY'
+          import bpy,runpy,pathlib
+          bpy.ops.wm.open_mainfile(filepath=str(pathlib.Path('baseline/episode.blend').resolve()))
+          runpy.run_path('story-studio/forest_lookdev.py',run_name='__main__')
+          PY
           test -s output/forest_hero.png && test -s output/forest_raw.png
       - uses: actions/upload-artifact@v4
         if: always()
