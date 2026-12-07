@@ -13,8 +13,9 @@ jobs:
       - name: Install Blender and FFmpeg
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y blender ffmpeg
+          sudo apt-get install -y blender ffmpeg python3-numpy
           blender --version
+          blender -b --python-exit-code 1 --python-expr "import numpy; print('NUMPY_OK', numpy.__version__)"
       - name: Download external assets and credits
         run: |
           mkdir -p assets output/frames
@@ -40,6 +41,7 @@ jobs:
           root=pathlib.Path.cwd()
           bpy.ops.wm.read_factory_settings(use_empty=True)
           s=bpy.context.scene
+          s.render.fps=12
           bpy.ops.import_scene.gltf(filepath=str(root/'assets/Fox.glb'))
           objs=list(s.objects)
           meshes=[o for o in objs if o.type=='MESH']
