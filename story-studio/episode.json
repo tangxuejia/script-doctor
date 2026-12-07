@@ -1,0 +1,31 @@
+{
+  "schema": "story-studio/1",
+  "title": "森林里的小鸭",
+  "asset": "mint-yellow-duckling",
+  "environment": "mossy-forest",
+  "fps": 12,
+  "quality": "preview",
+  "shots": [
+    {
+      "action": "look",
+      "camera": "medium",
+      "seconds": 3,
+      "caption": "小鸭听见森林中的声音。",
+      "narration": "小鸭停下脚步，仔细听。"
+    },
+    {
+      "action": "walk",
+      "camera": "wide",
+      "seconds": 4,
+      "caption": "小鸭小心地向前走。",
+      "narration": "它沿着林间小路向前走。"
+    },
+    {
+      "action": "idle",
+      "camera": "close",
+      "seconds": 3,
+      "caption": "小鸭停下来观察周围。",
+      "narration": "小鸭安心地停下来。"
+    }
+  ]
+}
