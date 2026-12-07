@@ -1,0 +1,67 @@
+name: Forest foliage alpha repair
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-forest-alpha.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  alpha:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: forest-lookdev
+          run-id: 47890857406
+          github-token: ${{ github.token }}
+          path: baseline
+      - name: Acquire exact asset opacity texture
+        run: |
+          mkdir -p output assets
+          python3 - <<'PY'
+          import pathlib,json,sys
+          sys.path.insert(0,'story-studio')
+          import fetch_scene_assets as f
+          f.MAX_TOTAL=8*1024*1024
+          meta=json.loads(f.request('https://api.polyhaven.com/files/moss_01',1024*1024,{'api.polyhaven.com'}))
+          candidates=[]
+          def walk(x):
+              if isinstance(x,dict):
+                  if isinstance(x.get('url'),str):
+                      u=x['url'].lower()
+                      if 'moss_01_alpha' in u and '1k' in u and u.endswith('.jpg'):candidates.append(x)
+                  for v in x.values():walk(v)
+              elif isinstance(x,list):
+                  for v in x:walk(v)
+          walk(meta)
+          if candidates:
+              rec=f.file(candidates[0]['url'],pathlib.Path('assets/moss_alpha.jpg'),candidates[0])
+          else:
+              rec=f.file('https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/moss_01/moss_01_alpha_1k.jpg',pathlib.Path('assets/moss_alpha.jpg'))
+          assert pathlib.Path('assets/moss_alpha.jpg').read_bytes()[:2]==b'\xff\xd8'
+          pathlib.Path('output/alpha_source.json').write_text(json.dumps(dict(source='https://polyhaven.com/a/moss_01',license='CC0',file=rec),indent=2))
+          PY
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install previously verified Blender build
+        run: |
+          python -m venv /tmp/bpy-env
+          /tmp/bpy-env/bin/pip install --disable-pip-version-check --retries 1 --timeout 45 'bpy==4.2.23'
+      - name: Render one repaired keyframe
+        run: |
+          /tmp/bpy-env/bin/python - <<'PY'
+          import bpy,runpy,pathlib
+          bpy.ops.wm.open_mainfile(filepath=str(pathlib.Path('baseline/forest_lookdev.blend').resolve()))
+          runpy.run_path('story-studio/repair_foliage_alpha.py',run_name='__main__')
+          PY
+          test -s output/forest_alpha_fixed.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: forest-alpha-repair
+          path: output/
+          retention-days: 3
