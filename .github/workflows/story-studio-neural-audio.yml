@@ -1,0 +1,59 @@
+name: Neural voice postproduction
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-neural-audio.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  voice:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: story-episode
+          run-id: 47863984182
+          github-token: ${{ github.token }}
+          path: baseline
+      - name: Install CPU speech model dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng ffmpeg fonts-noto-cjk
+          python3 -m venv /tmp/voice-env
+          /tmp/voice-env/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch
+          /tmp/voice-env/bin/pip install 'kokoro==0.9.4' 'misaki[zh]' soundfile
+      - name: Prepare shortened narration without changing video timing
+        run: |
+          mkdir -p output
+          python3 - <<'PY'
+          import json,pathlib
+          p=json.loads(pathlib.Path('story-studio/episode.example.json').read_text())
+          for s,words in zip(p['shots'],['听，什么声音？','小鸭向前走。','这里真安静。']):
+              s['narration']=words
+          pathlib.Path('output/voice_episode.json').write_text(json.dumps(p,ensure_ascii=False,indent=2))
+          PY
+      - name: Generate neural voice and subtitle track
+        run: /tmp/voice-env/bin/python story-studio/neural_audio.py output/voice_episode.json
+      - name: Encode existing 120 frames with new voice
+        run: |
+          test "$(find baseline/frames -name '*.png' | wc -l)" -eq 120
+          ffmpeg -v error -framerate 12 -i baseline/frames/frame_%04d.png -i output/neural_narration.wav -vf "hqdn3d=1.2:1.0:3.0:2.0,subtitles=output/subtitles.srt:force_style='FontName=Noto Sans CJK SC,FontSize=14,Outline=2,MarginV=25'" -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart output/neural_episode.mp4
+          ffmpeg -v error -i output/neural_episode.mp4 -f null -
+          ffprobe -v error -show_streams -of json output/neural_episode.mp4 > output/video.json
+          python3 - <<'PY'
+          import json
+          s=json.load(open('output/video.json'))['streams']
+          v=next(x for x in s if x['codec_type']=='video')
+          a=next(x for x in s if x['codec_type']=='audio')
+          assert int(v['nb_frames'])==120 and abs(float(v['duration'])-10)<.05 and abs(float(a['duration'])-10)<.15
+          print('NEURAL_VIDEO_OK')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: neural-postproduction
+          path: output/
+          retention-days: 3
