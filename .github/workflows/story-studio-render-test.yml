@@ -1,0 +1,103 @@
+name: Story Studio asset and Blender smoke test
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-render-test.yml']
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Install Blender and FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y blender ffmpeg
+          blender --version
+      - name: Download external assets and credits
+        run: |
+          mkdir -p assets output/frames
+          curl --fail --location --retry 2 --max-time 90 https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/Fox/glTF-Binary/Fox.glb -o assets/Fox.glb
+          curl --fail --location --retry 2 --max-time 90 https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/Fox/LICENSE.md -o output/Fox-LICENSE.md
+          curl --fail --location --retry 2 --max-time 90 https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/mossy_forest_1k.hdr -o assets/mossy_forest.hdr
+          python3 - <<'PY'
+          import pathlib, struct, hashlib, json
+          p=pathlib.Path('assets/Fox.glb')
+          b=p.read_bytes()
+          assert b[:4]==b'glTF' and struct.unpack_from('<II',b,4)==(2,len(b))
+          h=pathlib.Path('assets/mossy_forest.hdr')
+          assert h.read_bytes().startswith((b'#?RADIANCE',b'#?RGBE'))
+          records=[{'file':str(f),'bytes':f.stat().st_size,'sha256':hashlib.sha256(f.read_bytes()).hexdigest()} for f in (p,h)]
+          pathlib.Path('output/assets.json').write_text(json.dumps(records,indent=2))
+          pathlib.Path('output/credits.txt').write_text('Fox model: PixelMannen, @tomkranis, Asobo Studio and @scurest; see accompanying upstream LICENSE and README https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Fox. Forest HDRI: Greg Zaal / Poly Haven, CC0 https://polyhaven.com/a/mossy_forest. Technical test only; not a final production asset.\n')
+          PY
+      - name: Create scene and render 12 frames
+        run: |
+          cat > /tmp/story-render.py <<'PY'
+          import bpy, math, pathlib, json
+          from mathutils import Vector
+          root=pathlib.Path.cwd()
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          s=bpy.context.scene
+          bpy.ops.import_scene.gltf(filepath=str(root/'assets/Fox.glb'))
+          objs=list(s.objects)
+          meshes=[o for o in objs if o.type=='MESH']
+          rigs=[o for o in objs if o.type=='ARMATURE']
+          assert meshes and rigs
+          actions=list(bpy.data.actions)
+          assert actions
+          # Preserve the imported animation; choose walk if present.
+          for rig in rigs:
+              candidates=[a for a in actions if 'walk' in a.name.lower()]
+              if candidates:
+                  ad=rig.animation_data_create()
+                  ad.use_nla=False
+                  ad.action=candidates[0]
+          bpy.context.view_layer.update()
+          pts=[o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+          lo=Vector(tuple(min(p[i] for p in pts) for i in range(3)))
+          hi=Vector(tuple(max(p[i] for p in pts) for i in range(3)))
+          size=max(hi-lo)
+          assert size>0
+          center=(lo+hi)/2
+          bpy.ops.mesh.primitive_plane_add(size=size*12,location=(center.x,center.y,lo.z-size*.015))
+          ground=bpy.context.object
+          mat=bpy.data.materials.new('Forest earth'); mat.use_nodes=True
+          bs=mat.node_tree.nodes.get('Principled BSDF')
+          bs.inputs['Base Color'].default_value=(.12,.18,.065,1)
+          bs.inputs['Roughness'].default_value=.93
+          ground.data.materials.append(mat)
+          world=bpy.data.worlds.new('Mossy forest')
+          s.world=world; world.use_nodes=True
+          nodes=world.node_tree.nodes
+          env=nodes.new('ShaderNodeTexEnvironment')
+          env.image=bpy.data.images.load(str(root/'assets/mossy_forest.hdr'))
+          world.node_tree.links.new(env.outputs['Color'],nodes['Background'].inputs['Color'])
+          nodes['Background'].inputs['Strength'].default_value=.75
+          def aim(o,p): o.rotation_euler=(Vector(p)-o.location).to_track_quat('-Z','Y').to_euler()
+          bpy.ops.object.light_add(type='AREA',location=center+Vector((size*-1.5,-size*1.5,size*2.5)))
+          key=bpy.context.object; key.data.energy=1000*(size**2); key.data.shape='DISK'; key.data.size=size*2; aim(key,center)
+          bpy.ops.object.camera_add(location=center+Vector((size*2.2,-size*3.3,size*1.3)))
+          cam=bpy.context.object; aim(cam,center); cam.data.type='ORTHO'; cam.data.ortho_scale=size*1.85; s.camera=cam
+          s.render.engine='CYCLES'; s.cycles.device='CPU'; s.cycles.samples=12; s.cycles.use_denoising=True
+          s.render.resolution_x=360; s.render.resolution_y=640; s.render.resolution_percentage=100
+          s.render.fps=12; s.frame_start=1; s.frame_end=12
+          s.render.image_settings.file_format='PNG'; s.render.filepath=str(root/'output/frames/frame_')
+          pathlib.Path('output/scene.json').write_text(json.dumps({'blender':bpy.app.version_string,'mesh_count':len(meshes),'rig_count':len(rigs),'actions':[a.name for a in actions],'frames':12,'renderer':'Cycles CPU'},indent=2))
+          bpy.ops.render.render(animation=True)
+          PY
+          blender -b --python-exit-code 1 --python /tmp/story-render.py
+          test "$(find output/frames -name '*.png' | wc -l)" -eq 12
+      - name: Encode and verify
+        run: |
+          ffmpeg -v error -framerate 12 -i output/frames/frame_%04d.png -c:v libx264 -pix_fmt yuv420p -movflags +faststart output/test.mp4
+          ffmpeg -v error -i output/test.mp4 -f null -
+          ffprobe -v error -show_format -show_streams -of json output/test.mp4 > output/video.json
+      - name: Upload test outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: story-studio-render-test
+          path: output/
+          retention-days: 3
