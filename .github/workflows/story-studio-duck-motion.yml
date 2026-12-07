@@ -1,0 +1,189 @@
+name: Duckling rig and motion test
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-duck-motion.yml']
+permissions:
+  contents: read
+jobs:
+  lookdev:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Install tested Blender environment
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y blender python3-numpy ffmpeg
+          blender -b --python-exit-code 1 --python-expr "import numpy; print(numpy.__version__)"
+      - name: Download licensed external assets
+        run: |
+          mkdir -p assets output
+          curl -fL --retry 2 --max-time 90 'https://cdn.mint.gg/owned-artifacts/0ad34d7cd68b9b7c2364e28eba85f4bc571c4ad1c6aa7e651126f469610b149c' -o assets/duck.glb
+          curl -fL --retry 2 --max-time 90 'https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/mossy_forest_1k.hdr' -o assets/forest.hdr
+          curl -fL --retry 2 --max-time 90 'https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forrest_ground_01/forrest_ground_01_diff_1k.jpg' -o assets/ground.jpg
+          python3 - <<'PY'
+          import pathlib,struct,hashlib,json
+          b=pathlib.Path('assets/duck.glb').read_bytes()
+          assert b[:4]==b'glTF' and struct.unpack_from('<II',b,4)==(2,len(b))
+          assert pathlib.Path('assets/ground.jpg').read_bytes()[:2]==b'\xff\xd8'
+          assert pathlib.Path('assets/forest.hdr').read_bytes().startswith((b'#?RADIANCE',b'#?RGBE'))
+          pathlib.Path('output/assets.json').write_text(json.dumps([{'path':str(p),'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in pathlib.Path('assets').iterdir()],indent=2))
+          pathlib.Path('output/credits.txt').write_text('Mint Yellow Duckling, CC0, https://mint.gg/free-3d-models/yellow-duckling\nPoly Haven Mossy Forest HDRI and Forest Ground 01, CC0, https://polyhaven.com/a/mossy_forest and https://polyhaven.com/a/forrest_ground_01\nExperimental automatic rig; not production-approved.\n')
+          PY
+      - name: Build four-bone duck rig and render
+        run: |
+          mkdir -p output/frames
+          cat > /tmp/motion.py <<'PY'
+          import bpy, math, pathlib, json, random
+          from mathutils import Vector, Matrix, Quaternion
+          from bpy_extras.object_utils import world_to_camera_view
+          p=pathlib.Path.cwd()
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          s=bpy.context.scene
+          bpy.ops.import_scene.gltf(filepath=str(p/'assets/duck.glb'))
+          meshes=[o for o in s.objects if o.type=='MESH']
+          assert len(meshes)==1
+          o=meshes[0]; bpy.context.view_layer.update()
+          coords=[o.matrix_world @ v.co for v in o.data.vertices]
+          lo=Vector(tuple(min(v[i] for v in coords) for i in range(3)))
+          hi=Vector(tuple(max(v[i] for v in coords) for i in range(3)))
+          base=Vector(((lo.x+hi.x)/2,(lo.y+hi.y)/2,lo.z)); sc=.42/max(hi-lo)
+          o.parent=None;o.matrix_world=Matrix.Identity(4)
+          o.data=o.data.copy()
+          for vert,v in zip(o.data.vertices,coords):vert.co=(v-base)*sc
+          for face in o.data.polygons: face.use_smooth=True
+          h=max(v.co.z for v in o.data.vertices)
+          verts=[v.co.copy() for v in o.data.vertices]
+          def avg(vs):return sum(vs,Vector((0,0,0)))/len(vs)
+          head=avg([v for v in verts if v.z>h*.79])
+          body=avg([v for v in verts if h*.36<v.z<h*.57])
+          forward=Vector((head.x-body.x,head.y-body.y,0))
+          assert forward.length>.01
+          forward.normalize()
+          side=Vector((-forward.y,forward.x,0))
+          neck=Vector((head.x,head.y,h*.59))
+          arm=bpy.data.armatures.new('DuckSkeleton');rig=bpy.data.objects.new('DuckRig',arm);s.collection.objects.link(rig)
+          bpy.context.view_layer.objects.active=rig;rig.select_set(True)
+          bpy.ops.object.mode_set(mode='EDIT')
+          def bone(name,a,b,parent=None):
+              q=arm.edit_bones.new(name);q.head=a;q.tail=b
+              if parent:q.parent=arm.edit_bones[parent]
+              return q
+          bone('Body',body,body+Vector((0,0,h*.22)))
+          bone('Head',neck,Vector((head.x,head.y,h*.98)),'Body')
+          for sign,name in [(1,'Foot.L'),(-1,'Foot.R')]:
+              subset=[v for v in verts if v.z<h*.24 and (v-body).dot(side)*sign>0]
+              assert subset,name
+              c=avg(subset)
+              bone(name,Vector((c.x,c.y,h*.32)),Vector((c.x,c.y,h*.035)),'Body')
+          bpy.ops.object.mode_set(mode='OBJECT')
+          def smooth(a,b,x):
+              t=max(0,min(1,(x-a)/(b-a)));return t*t*(3-2*t)
+          groups={n:o.vertex_groups.new(name=n) for n in ('Body','Head','Foot.L','Foot.R')}
+          counts={n:0 for n in groups}
+          for v in o.data.vertices:
+              z=v.co.z/h; hw=smooth(.58,.78,z);fw=1-smooth(.16,.33,z)
+              left=smooth(-.025,.025,(v.co-body).dot(side))
+              weights={'Body':1-hw-fw,'Head':hw,'Foot.L':fw*left,'Foot.R':fw*(1-left)}
+              assert abs(sum(weights.values())-1)<1e-6
+              for n,w in weights.items():
+                  if w>1e-6:groups[n].add([v.index],w,'REPLACE');counts[n]+=1
+          assert min(counts.values())>0
+          mod=o.modifiers.new('Duck deformation','ARMATURE');mod.object=rig
+          o.parent=rig
+          for b in rig.pose.bones:b.rotation_mode='QUATERNION'
+          def rotate(name,world_axis,angle,frame):
+              b=rig.pose.bones[name]
+              axis=b.bone.matrix_local.to_3x3().inverted() @ world_axis
+              b.rotation_quaternion=Quaternion(axis.normalized(),angle)
+              b.keyframe_insert(data_path='rotation_quaternion',frame=frame)
+          s.render.fps=12;s.frame_start=1;s.frame_end=36
+          # Look toward the sound, take two careful steps, settle.
+          for f in range(1,37):
+              t=(f-1)/35
+              walk=smooth(.23,.34,t)*(1-smooth(.73,.83,t))
+              phase=(t-.25)*math.tau*4
+              rotate('Head',Vector((0,0,1)),.34*math.sin(math.pi*min(1,t/.32))-.13*walk*math.sin(phase),f)
+              rotate('Body',side,.045*walk*math.sin(phase*2),f)
+              rotate('Foot.L',side,.29*walk*math.sin(phase),f)
+              rotate('Foot.R',side,-.29*walk*math.sin(phase),f)
+              rig.location=forward*(.22*smooth(.25,.82,t))
+              rig.location.z=.012*walk*abs(math.sin(phase))
+              rig.keyframe_insert(data_path='location',frame=f)
+          def evaluated(frame):
+              s.frame_set(frame);bpy.context.view_layer.update()
+              ev=o.evaluated_get(bpy.context.evaluated_depsgraph_get())
+              me=ev.to_mesh();v=[ev.matrix_world @ q.co for q in me.vertices];ev.to_mesh_clear();return v
+          # Avoid ground penetration; record evaluated deformation independently of root translation.
+          for f in range(1,37):
+              v=evaluated(f);minimum=min(q.z for q in v)
+              if minimum<.001:
+                  rig.location.z+=.001-minimum
+                  rig.keyframe_insert(data_path='location',frame=f)
+          v1=evaluated(1);r1=rig.location.copy()
+          v2=evaluated(19);r2=rig.location.copy()
+          delta=max(((a-r1)-(b-r2)).length for a,b in zip(v1,v2))
+          assert delta>.002, 'No nonrigid deformation'
+          s.frame_set(1)
+          bpy.ops.mesh.primitive_plane_add(size=200,location=(0,0,0));g=bpy.context.object
+          mat=bpy.data.materials.new('Scanned forest ground');mat.use_nodes=True
+          n=mat.node_tree.nodes;l=mat.node_tree.links
+          tex=n.new('ShaderNodeTexImage');tex.image=bpy.data.images.load(str(p/'assets/ground.jpg'))
+          co=n.new('ShaderNodeTexCoord');mapping=n.new('ShaderNodeVectorMath');mapping.operation='SCALE';mapping.inputs[3].default_value=2.6
+          l.new(co.outputs['Object'],mapping.inputs[0]);l.new(mapping.outputs[0],tex.inputs['Vector'])
+          dark=n.new('ShaderNodeMixRGB');dark.blend_type='MULTIPLY';dark.inputs[0].default_value=1;dark.inputs[2].default_value=(.46,.58,.37,1)
+          l.new(tex.outputs['Color'],dark.inputs[1])
+          bs=n.get('Principled BSDF');l.new(dark.outputs[0],bs.inputs['Base Color']);bs.inputs['Roughness'].default_value=.93
+          bump=n.new('ShaderNodeBump');bump.inputs['Strength'].default_value=.32;bump.inputs['Distance'].default_value=.006
+          l.new(tex.outputs['Color'],bump.inputs['Height']);l.new(bump.outputs['Normal'],bs.inputs['Normal']);g.data.materials.append(mat)
+          world=bpy.data.worlds.new('Forest');world.use_nodes=True;s.world=world
+          n=world.node_tree.nodes;env=n.new('ShaderNodeTexEnvironment');env.image=bpy.data.images.load(str(p/'assets/forest.hdr'));world.node_tree.links.new(env.outputs['Color'],n['Background'].inputs['Color']);n['Background'].inputs['Strength'].default_value=.55
+          def aim(obj,t):obj.rotation_euler=(Vector(t)-obj.location).to_track_quat('-Z','Y').to_euler()
+          for loc,power,color,size in [((-.6,-.7,1.05),24,(1,.83,.65),.65),((.45,.55,.8),15,(.82,.92,1),.5)]:
+              bpy.ops.object.light_add(type='AREA',location=loc);q=bpy.context.object;q.data.energy=power;q.data.color=color;q.data.shape='DISK';q.data.size=size;aim(q,(0,0,h*.5))
+          bpy.ops.object.camera_add();cam=bpy.context.object;s.camera=cam;cam.data.lens=49
+          cam.data.dof.use_dof=True;cam.data.dof.aperture_fstop=5.6
+          s.render.resolution_x=360;s.render.resolution_y=640;s.render.resolution_percentage=100
+          # Dolly tracks the duck while keeping feet and head inside frame.
+          bounds=[]
+          for f in range(1,37):
+              v=evaluated(f);focus=rig.location.copy()+Vector((0,0,h*.49));focus.z=h*.49
+              t=(f-1)/35
+              cam.location=focus+forward*(.67-.08*t)+side*(.83+.09*t)+Vector((0,0,.53))
+              aim(cam,focus);cam.data.dof.focus_distance=(cam.location-focus).length
+              cam.keyframe_insert(data_path='location',frame=f);cam.keyframe_insert(data_path='rotation_euler',frame=f);cam.data.keyframe_insert(data_path='dof.focus_distance',frame=f)
+              bpy.context.view_layer.update()
+              uv=[world_to_camera_view(s,cam,q) for q in v]
+              limits=[min(q.x for q in uv),max(q.x for q in uv),min(q.y for q in uv),max(q.y for q in uv)]
+              bounds.append(limits)
+          assert all(a>.015 and b<.985 and c>.015 and d<.985 for a,b,c,d in bounds),str(bounds)
+          s.render.engine='CYCLES';s.cycles.device='CPU';s.cycles.samples=48;s.cycles.use_denoising=False
+          for layer in s.view_layers:layer.cycles.use_denoising=False
+          s.render.image_settings.file_format='PNG'
+          s.render.filepath=str(p/'output/frames/frame_')
+          pathlib.Path('output/scene.json').write_text(json.dumps({'vertices':len(verts),'triangles':len(o.data.polygons),'bones':list(groups),'weighted_vertices':counts,'nonrigid_delta_m':delta,'camera_bounds':bounds,'frames':36,'fps':12,'rig_type':'heuristic spatial skinning; not artist-authored','renderer':'Cycles CPU'},indent=2))
+          s.frame_set(1);bpy.ops.file.pack_all();bpy.ops.wm.save_as_mainfile(filepath=str(p/'output/duck_rig.blend'))
+          bpy.ops.render.render(animation=True)
+          s.frame_set(10);s.render.resolution_x=540;s.render.resolution_y=960;s.cycles.samples=192;s.render.filepath=str(p/'output/hero.png')
+          bpy.ops.render.render(write_still=True)
+          PY
+          blender -b --python-exit-code 1 --python /tmp/motion.py
+          test "$(find output/frames -name '*.png' | wc -l)" -eq 36
+      - name: Encode and independently verify
+        run: |
+          ffmpeg -v error -framerate 12 -i output/frames/frame_%04d.png -vf hqdn3d=1.2:1.0:3.0:2.0 -c:v libx264 -pix_fmt yuv420p -movflags +faststart output/duck_motion.mp4
+          ffmpeg -v error -i output/duck_motion.mp4 -f null -
+          ffprobe -v error -show_format -show_streams -of json output/duck_motion.mp4 > output/video.json
+          python3 - <<'PY'
+          import json,pathlib
+          v=json.loads(pathlib.Path('output/video.json').read_text())['streams'][0]
+          assert int(v['nb_frames'])==36 and abs(float(v['duration'])-3)<.05
+          print('VIDEO_OK',v['nb_frames'],v['duration'])
+          PY
+      - name: Upload outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: duck-motion
+          path: output/
+          retention-days: 3
