@@ -1,0 +1,60 @@
+name: Story Studio duck down and performance
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-performance.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  performance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: contact-audit
+          run-id: 47930723613
+          github-token: ${{ github.token }}
+          path: baseline
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install verified Blender package
+        run: |
+          python -m venv /tmp/bpy-env
+          /tmp/bpy-env/bin/pip install --disable-pip-version-check --retries 1 --timeout 45 'bpy==4.2.23'
+          command -v ffmpeg
+      - name: Refine character and render bounded comparison
+        run: |
+          test -s baseline/contact.blend
+          mkdir -p output
+          /tmp/bpy-env/bin/python - <<'PY'
+          import bpy,pathlib,runpy
+          bpy.ops.wm.open_mainfile(filepath=str(pathlib.Path('baseline/contact.blend').resolve()))
+          runpy.run_path('story-studio/refine_performance.py',run_name='__main__')
+          PY
+          test -s output/hero.png
+          test "$(find output/frames -name '*.png' | wc -l)" -eq 12
+      - name: Verify short animation and output metrics
+        run: |
+          ffmpeg -v error -framerate 12 -start_number 49 -i output/frames/frame_%04d.png -c:v libx264 -pix_fmt yuv420p -movflags +faststart output/performance.mp4
+          ffmpeg -v error -i output/performance.mp4 -f null -
+          ffprobe -v error -show_streams -of json output/performance.mp4 > output/video_audit.json
+          python3 - <<'PY'
+          import json
+          v=json.load(open('output/video_audit.json'))['streams'][0]
+          assert int(v['nb_frames'])==12 and abs(float(v['duration'])-1)<.05
+          d=json.load(open('output/down_audit.json'))
+          assert 10000<=d['strands']<=20000
+          p=json.load(open('output/slip_audit.json'))
+          assert p['ground_error_mm']<.1
+          print('PERFORMANCE_RENDER_OK',p)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: duck-performance
+          path: output/
+          retention-days: 3
