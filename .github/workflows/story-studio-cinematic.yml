@@ -1,0 +1,58 @@
+name: Story Studio cinematic forest single frame
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-cinematic.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: story-studio-cinematic-single-frame
+  cancel-in-progress: false
+jobs:
+  art:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: duck-performance
+          run-id: 47950311498
+          github-token: ${{ github.token }}
+          path: baseline
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install previously verified Blender
+        run: |
+          python -m venv /tmp/bpy-env
+          /tmp/bpy-env/bin/pip install --disable-pip-version-check --retries 1 --timeout 45 'bpy==4.2.23'
+          /tmp/bpy-env/bin/python -m py_compile story-studio/cinematic_forest.py
+      - name: Render a single hero still
+        run: |
+          test -s baseline/performance.blend
+          mkdir -p output
+          cp baseline/hero.png output/before.png
+          /tmp/bpy-env/bin/python - <<'PY'
+          import bpy,pathlib,runpy
+          bpy.ops.wm.open_mainfile(filepath=str(pathlib.Path('baseline/performance.blend').resolve()))
+          runpy.run_path('story-studio/cinematic_forest.py',run_name='__main__')
+          PY
+          test -s output/hero.png
+          /tmp/bpy-env/bin/python - <<'PY'
+          import json,struct
+          a=json.load(open('output/art_audit.json'))
+          assert a['frame']==56 and a['grass_clumps']>=250 and a['fallen_leaves']>=100 and a['understory_shrubs']>=2
+          for name in ('before','hero'):
+              with open('output/'+name+'.png','rb') as f:
+                  h=f.read(24)
+              assert h[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack('>II',h[16:24])==(540,960)
+          print('SINGLE_FRAME_TECHNICAL_OK; visual approval still required')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cinematic-forest
+          path: output/
+          retention-days: 3
