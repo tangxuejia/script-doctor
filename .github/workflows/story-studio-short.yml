@@ -1,0 +1,101 @@
+name: Story Studio upgraded ten-second short
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-short.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: story-studio-upgraded-short
+  cancel-in-progress: false
+jobs:
+  short:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: material-lighting
+          run-id: 47976707227
+          github-token: ${{ github.token }}
+          path: baseline
+      - uses: actions/download-artifact@v4
+        with:
+          name: neural-postproduction
+          run-id: 47877954040
+          github-token: ${{ github.token }}
+          path: audio
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU renderer and media tools
+        run: |
+          python -m venv /tmp/bpy-env
+          /tmp/bpy-env/bin/pip install --disable-pip-version-check --retries 1 --timeout 45 'bpy==4.2.23'
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null || ! fc-list :lang=zh | grep -q .; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk
+          fi
+          test -s audio/neural_narration.wav
+          test -s audio/subtitles.srt
+          test -s baseline/material_lighting.blend
+          ffprobe -v error -show_entries format=duration -of default=nw=1 audio/neural_narration.wav
+      - name: Render upgraded scene, hard CPU time budget
+        run: |
+          mkdir -p output/frames
+          timeout 15m /tmp/bpy-env/bin/python - <<'PY'
+          import bpy,pathlib,time,json
+          root=pathlib.Path.cwd()
+          bpy.ops.wm.open_mainfile(filepath=str(root/'baseline/material_lighting.blend'))
+          s=bpy.context.scene
+          assert s.camera and s.frame_start<=1 and s.frame_end>=120,(s.frame_start,s.frame_end)
+          s.render.engine='CYCLES'
+          s.cycles.device='CPU'
+          s.cycles.samples=8
+          s.cycles.use_denoising=True
+          for layer in s.view_layers: layer.cycles.use_denoising=True
+          s.render.resolution_x=360
+          s.render.resolution_y=640
+          s.render.resolution_percentage=100
+          s.render.fps=12
+          s.render.fps_base=1
+          s.render.image_settings.file_format='PNG'
+          s.render.use_persistent_data=True
+          timings=[]
+          for i in range(1,121):
+              t=time.monotonic()
+              s.frame_set(i)
+              s.render.filepath=str(root/'output/frames'/f'frame_{i:04d}.png')
+              bpy.ops.render.render(write_still=True)
+              timings.append(time.monotonic()-t)
+              print('SHORT_FRAME',i,round(timings[-1],2),flush=True)
+              if i==3 and sum(timings[1:])/2*117+sum(timings)>830:
+                  raise RuntimeError('Projected CPU time exceeds bounded test budget; no fake completion')
+          (root/'output/render_audit.json').write_text(json.dumps({'actual_frames':len(timings),'frame_seconds':timings,'fps':12,'resolution':[360,640],'samples':8,'denoising':True,'engine':'Cycles CPU','scope':'upgraded 10-second preview; not final commercial quality'},indent=2))
+          PY
+      - name: Compose existing verified neural narration and captions
+        run: |
+          test "$(find output/frames -name 'frame_*.png' | wc -l)" -eq 120
+          cp audio/subtitles.srt output/subtitles.srt
+          ffmpeg -v error -framerate 12 -start_number 1 -i output/frames/frame_%04d.png -i audio/neural_narration.wav -vf "subtitles=output/subtitles.srt:force_style='FontName=Noto Sans CJK SC,FontSize=16,Outline=2,Alignment=2,MarginV=24'" -map 0:v:0 -map 1:a:0 -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -c:a aac -b:a 128k -t 10 -movflags +faststart output/upgraded_short.mp4
+          ffmpeg -v error -xerror -i output/upgraded_short.mp4 -f null -
+          ffprobe -v error -count_frames -show_streams -show_format -of json output/upgraded_short.mp4 > output/media_audit.json
+          python - <<'PY'
+          import json
+          a=json.load(open('output/media_audit.json'))
+          v=next(s for s in a['streams'] if s['codec_type']=='video')
+          audio=next(s for s in a['streams'] if s['codec_type']=='audio')
+          assert int(v['nb_read_frames'])==120
+          assert (v['width'],v['height'])==(360,640)
+          assert v['codec_name']=='h264' and audio['codec_name']=='aac'
+          assert abs(float(a['format']['duration'])-10)<.1
+          print('UPGRADED_SHORT_TECHNICAL_OK; subjective quality still pending')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upgraded-ten-second-short
+          path: output/
+          retention-days: 3
