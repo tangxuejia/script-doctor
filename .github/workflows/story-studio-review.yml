@@ -1,0 +1,112 @@
+name: Story Studio material lighting and mobile review
+on:
+  push:
+    branches: [story-studio-render-test]
+    paths: ['.github/workflows/story-studio-review.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: story-studio-review-bounded
+  cancel-in-progress: false
+jobs:
+  material:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cinematic-forest
+          run-id: 47968828055
+          github-token: ${{ github.token }}
+          path: baseline
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install verified CPU renderer
+        run: |
+          python -m venv /tmp/bpy-env
+          /tmp/bpy-env/bin/pip install --disable-pip-version-check --retries 1 --timeout 45 'bpy==4.2.23'
+          /tmp/bpy-env/bin/python -m py_compile story-studio/refine_material_lighting.py
+      - name: One still only
+        run: |
+          mkdir -p output
+          cp baseline/hero.png output/before.png
+          /tmp/bpy-env/bin/python - <<'PY'
+          import bpy,pathlib,runpy
+          bpy.ops.wm.open_mainfile(filepath=str(pathlib.Path('baseline/cinematic_forest.blend').resolve()))
+          runpy.run_path('story-studio/refine_material_lighting.py',run_name='__main__')
+          PY
+          test -s output/hero.png
+          test -s output/material_lighting.blend
+          python - <<'PY'
+          import json,struct
+          a=json.load(open('output/material_audit.json'))
+          assert a['new_lights']==4 and not a['animation_changed']
+          with open('output/hero.png','rb') as f: h=f.read(24)
+          assert h[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack('>II',h[16:24])==(540,960)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: material-lighting
+          path: output/
+          retention-days: 3
+  mobile-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: neural-postproduction
+          run-id: 47877954040
+          github-token: ${{ github.token }}
+          path: media
+      - name: Install browser
+        run: |
+          npm install --no-save playwright
+          npx playwright install chromium
+      - name: Exercise only the new local video review feature
+        run: |
+          mkdir -p review
+          export SAMPLE="$(find media -name neural_episode.mp4 -print -quit)"
+          test -s "$SAMPLE"
+          node --input-type=module - <<'JS'
+          import {chromium} from 'playwright';
+          import {pathToFileURL} from 'node:url';
+          import fs from 'node:fs/promises';
+          const browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+          try {
+            const page=await browser.newPage({viewport:{width:390,height:844},isMobile:true});
+            const errors=[],requests=[];
+            page.on('pageerror',e=>errors.push(String(e)));
+            await page.route(/^https?:/,route=>{requests.push(route.request().url());return route.abort()});
+            await page.goto(pathToFileURL(process.cwd()+'/story-studio/workbench.html').href);
+            const report=page.locator('#videoReport');
+            await page.locator('#videoFile').setInputFiles(process.env.SAMPLE);
+            await page.waitForFunction(()=>document.querySelector('#videoReport').textContent.includes('元数据已读取'),{},{timeout:20000});
+            const meta=await page.locator('#videoPreview').evaluate(v=>({duration:v.duration,width:v.videoWidth,height:v.videoHeight,src:v.src}));
+            if(Math.abs(meta.duration-10)>.1||meta.width!==360||meta.height!==640||!meta.src.startsWith('blob:'))throw Error(JSON.stringify(meta));
+            await page.locator('#videoPreview').evaluate(v=>{v.muted=true;return v.play()});
+            await page.waitForFunction(()=>document.querySelector('#videoPreview').currentTime>.3);
+            await page.locator('#review').screenshot({path:'review/preview.png'});
+            await page.locator('#videoClear').click();
+            if(await page.locator('#videoPreview').isVisible()||!(await report.innerText()).includes('未选择'))throw Error('Clear failed');
+            await page.locator('#videoFile').setInputFiles({name:'broken.mp4',mimeType:'video/mp4',buffer:Buffer.from('not a video')});
+            await page.waitForFunction(()=>document.querySelector('#videoReport').textContent.includes('无法读取'),{},{timeout:10000});
+            await page.locator('#videoClear').click();
+            if(errors.length||requests.length)throw Error(JSON.stringify({errors,requests}));
+            if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+2))throw Error('Horizontal overflow');
+            delete meta.src;
+            await fs.writeFile('review/audit.json',JSON.stringify({...meta,playback:true,clear:true,invalid_video_rejected:true,http_requests:0},null,2));
+            console.log('LOCAL_VIDEO_REVIEW_OK');
+          } finally {await browser.close()}
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mobile-video-review
+          path: review/
+          retention-days: 3
