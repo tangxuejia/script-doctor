@@ -34,10 +34,9 @@ for ob in (ground,bank):
     noise.inputs["Detail"].default_value=4;noise.inputs["Roughness"].default_value=.72
     l.new(geom.outputs["Position"],noise.inputs["Vector"])
     ramp=n.new("ShaderNodeValToRGB")
-    ramp.color_ramp.elements.remove(ramp.color_ramp.elements[1])
     points=[(0,(.030,.015,.006,1)),(.34,(.065,.035,.012,1)),(.50,(.13,.075,.027,1)),(.65,(.115,.16,.039,1)),(1,(.23,.30,.086,1))]
     for i,(p,c) in enumerate(points):
-        el=ramp.color_ramp.elements[0] if i==0 else ramp.color_ramp.elements.new(p)
+        el=ramp.color_ramp.elements[0] if i==0 else (ramp.color_ramp.elements[-1] if i==len(points)-1 else ramp.color_ramp.elements.new(p))
         el.position=p;el.color=c
     l.new(noise.outputs["Fac"],ramp.inputs["Fac"])
     base=bs.inputs["Base Color"];mix=n.new("ShaderNodeMixRGB");mix.blend_type="MIX";mix.inputs[0].default_value=.72
